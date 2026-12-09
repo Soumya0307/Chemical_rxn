@@ -248,45 +248,125 @@ def reduce_operators(hamiltonian, jumps, qubits, *, energy_tolerance=1.6e-3,
             sector_isometry = np.eye(2**n)
         if reference_energy is None:
             reference_energy = float(np.linalg.eigvalsh(sector_isometry.conj().T@full_matrix@sector_isometry)[0])
-    maximum_fixed = len(constraints)
-    if retained_qubits is not None:
-        maximum_fixed = n-retained_qubits
-        if maximum_fixed > len(constraints):
-            raise ValueError('Requested more fixed qubits than the noncontextual constraints provide.')
-    for count in range(maximum_fixed,-1,-1):
-        chosen,chosen_signs = constraints[:count],signs[:count]
-        cliff,piv = _diagonalize(chosen,qubits)
-        # Solve the diagonal parity equations for the fixed pivot bits.
+    # Evaluate arbitrary subsets, rather than only prefixes of constraints.
+    cache = {}
+    diagnostics.update(selection_method='energy_guided_pair_greedy',
+                       constraint_labels=[str(c) for c in constraints],
+                       release_order=[], selected_path=[], sector_bootstrap=[])
+
+    def evaluate(kept):
+        kept = tuple(sorted(kept))
+        if kept in cache:
+            return cache[kept]
+        chosen = [constraints[i] for i in kept]
+        chosen_signs = [signs[i] for i in kept]
+        cliff, piv = _diagonalize(chosen, qubits)
         values = {}
-        for g,sign in zip(chosen,chosen_signs):
+        for g, sign in zip(chosen, chosen_signs):
             image = g.after(cliff)
             unknown = [q for q in image if q not in values]
             if len(unknown) != 1:
                 raise RuntimeError('Unexpected stabilizer elimination order.')
-            values[unknown[0]] = int(round(sign/float(image.coefficient.real)*
-                                      np.prod([values[q] for q in image if q in values])))
-        output_qubits = tuple(cirq.LineQubit.range(qubits[0].x,qubits[0].x+n-count)) if qubits else ()
-        reduction = Reduction(None,[],output_qubits,qubits,rotations,cliff,values,diagnostics)
+            values[unknown[0]] = int(round(
+                sign / float(image.coefficient.real)
+                * np.prod([values[q] for q in image if q in values])))
+        output_qubits = (tuple(cirq.LineQubit.range(
+            qubits[0].x, qubits[0].x + n - len(kept))) if qubits else ())
+        reduction = Reduction(None, [], output_qubits, qubits,
+                              rotations, cliff, values, diagnostics)
         reduction.hamiltonian = reduction.project_operator(hamiltonian)
-        reduction.jumps = [Jump(j.name,reduction.project_operator(j.operator),j.pair) for j in jumps]
-        error,energy = None,None
+        energy, error, sector_dimension = None, None, None
         if full_matrix is not None:
             v = reduction.isometry(max_qubits)
-            # Exact intersection with the requested physical sector.
-            gram = v.conj().T@sector_isometry@sector_isometry.conj().T@v
-            ev,vec = np.linalg.eigh(gram)
-            basis = vec[:,ev>1-1e-8]
-            if basis.shape[1]:
-                reduced = reduction.hamiltonian.matrix(qubits=output_qubits)
-                energy = float(np.linalg.eigvalsh(basis.conj().T@reduced@basis)[0])
-                error = abs(energy-reference_energy)
-        diagnostics['candidates'].append(dict(retained_qubits=n-count,energy=energy,error=error))
-        if retained_qubits is not None or (error is not None and error<=energy_tolerance) or count == 0:
-            diagnostics.update(retained_qubits=n-count,energy_error=error,
-                energy_validated=error is not None and error<=energy_tolerance,
-                reference_energy=reference_energy)
-            # With no constraints, return the original representation exactly.
-            if count == 0:
-                reduction = identity_reduction(hamiltonian,jumps,qubits)
-                reduction.diagnostics = diagnostics
-            return reduction
+            # Preserve the original physical-sector intersection test.
+            overlap = sector_isometry.conj().T @ v
+            gram = overlap.conj().T @ overlap
+            ev, vec = np.linalg.eigh(gram)
+            basis = vec[:, ev > 1 - 1e-8]
+            sector_dimension = basis.shape[1]
+            if sector_dimension:
+                matrix = reduction.hamiltonian.matrix(qubits=output_qubits)
+                energy = float(np.linalg.eigvalsh(
+                    basis.conj().T @ matrix @ basis)[0])
+                error = abs(energy - reference_energy)
+        diagnostics['candidates'].append(dict(
+            kept_constraints=list(kept), retained_qubits=n - len(kept),
+            sector_dimension=sector_dimension, energy=energy, error=error))
+        cache[kept] = dict(reduction=reduction, energy=energy, error=error)
+        return cache[kept]
+
+    def acceptable(trial):
+        return trial['error'] is not None and trial['error'] <= energy_tolerance
+
+    def finish(kept, trial):
+        diagnostics.update(
+            kept_constraints=list(kept), retained_qubits=n - len(kept),
+            energy_error=trial['error'], energy_validated=acceptable(trial),
+            reference_energy=reference_energy)
+        if not kept:
+            reduction = identity_reduction(hamiltonian, jumps, qubits)
+        else:
+            reduction = trial['reduction']
+            reduction.jumps = [Jump(j.name, reduction.project_operator(j.operator),
+                                   j.pair) for j in jumps]
+        reduction.diagnostics = diagnostics
+        return reduction
+
+    # Preserve explicitly requested sizes as a separate, manual mode.
+    if retained_qubits is not None:
+        count = n - retained_qubits
+        if count > len(constraints):
+            raise ValueError('Requested more fixed qubits than the noncontextual constraints provide.')
+        kept = tuple(range(count))
+        diagnostics['selection_method'] = 'manual_size_fixed_prefix'
+        diagnostics['selected_path'].append(list(kept))
+        return finish(kept, evaluate(kept))
+
+    kept = tuple(range(len(constraints)))
+    current = evaluate(kept)
+    diagnostics['selected_path'].append(list(kept))
+    while True:
+        if acceptable(current) or not kept:
+            return finish(kept, current)
+
+        # Choose the pair with the lowest resulting energy. Since every
+        # pair starts from the same subspace, this maximizes improvement.
+        best_trial = None
+        for batch_size in range(min(2, len(kept)), len(kept) + 1):
+            for released in combinations(kept, batch_size):
+                candidate_kept = tuple(i for i in kept if i not in released)
+                trial = evaluate(candidate_kept)
+                if trial['energy'] is None:
+                    continue  # Empty intersection with the requested sector.
+                if best_trial is None or trial['energy'] < best_trial['energy']:
+                    best_kept, best_trial = candidate_kept, trial
+                    best_released = released
+            if best_trial is not None:
+                break
+            # If every pair is infeasible, try larger releases until a
+            # sector-compatible starting subspace exists.
+        if best_trial is None:
+            raise ValueError('No candidate intersects the requested physical sector.')
+
+        if batch_size == 2:
+            # Check both orders within the chosen pair, so an acceptable
+            # odd-qubit space is considered before the pair endpoint.
+            intermediates = []
+            for first in best_released:
+                middle = tuple(i for i in kept if i != first)
+                intermediates.append((first, middle, evaluate(middle)))
+            first, middle, middle_trial = min(
+                intermediates,
+                key=lambda item: (float('inf') if item[2]['energy'] is None
+                                  else item[2]['energy']))
+            diagnostics['release_order'].append(first)
+            diagnostics['selected_path'].append(list(middle))
+            if acceptable(middle_trial):
+                return finish(middle, middle_trial)
+            diagnostics['release_order'].extend(i for i in best_released if i != first)
+        else:
+            diagnostics['release_order'].extend(best_released)
+            if batch_size > 2:
+                diagnostics['sector_bootstrap'].append(list(best_released))
+        kept, current = best_kept, best_trial
+        diagnostics['selected_path'].append(list(kept))
