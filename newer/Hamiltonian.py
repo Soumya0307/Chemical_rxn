@@ -62,7 +62,15 @@ def to_openfermion(operator, qubits):
     return result
 
 
-def spectral_range(operator, qubits, *, method='sparse', max_qubits=14):
+def sparse_matrix(operator, qubits):
+    """Use the same big-endian qubit order on both supported Cirq versions."""
+    if hasattr(operator, 'sparse_matrix'):
+        return operator.sparse_matrix(qubits)
+    from openfermion import get_sparse_operator
+    return get_sparse_operator(to_openfermion(operator, qubits), n_qubits=len(qubits)).tocsr()
+
+
+def spectral_range(operator, qubits, *, method='sparse', max_qubits=14, matrix=None):
     """Return (lower, upper); 'bound' is a scalable, rigorous Pauli-norm bound."""
     terms = list(cirq.PauliSum.wrap(operator))
     constant = sum(float(t.coefficient.real) for t in terms if not t)
@@ -72,8 +80,7 @@ def spectral_range(operator, qubits, *, method='sparse', max_qubits=14):
     if len(qubits) > max_qubits:
         raise ValueError("Spectral calculation exceeds max_spectral_qubits; use "
                          "spectral_method='bound' or an explicit filter_wmax.")
-    from openfermion import get_sparse_operator
-    sparse = get_sparse_operator(to_openfermion(operator, qubits), n_qubits=len(qubits))
+    sparse = sparse_matrix(operator, qubits) if matrix is None else matrix
     if method == 'dense' or sparse.shape[0] <= 4:
         ev = np.linalg.eigvalsh(sparse.toarray())
         return float(ev[0]), float(ev[-1])
@@ -201,7 +208,9 @@ def build_molecule(geometry, basis='sto-3g', multiplicity=1, charge=0,
     one_body, two_body = spinorb_from_spatial(h1, h2)
     interaction = InteractionOperator(float(constant), one_body, .5*two_body)
     fermion = get_fermion_operator(interaction)
-    of_qubit = jordan_wigner(fermion)
+    # Map conjugate electronic terms together. Mapping monomials separately
+    # can prune one partner of a near-zero partial sum in OpenFermion.
+    of_qubit = jordan_wigner(interaction)
     of_qubit.compress()
     qubits = tuple(cirq.LineQubit.range(ancilla_index+1, ancilla_index+1+len(one_body)))
     result = HamiltonianData(interaction, fermion, to_cirq(of_qubit, qubits), qubits,

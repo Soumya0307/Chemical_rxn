@@ -46,6 +46,53 @@ def circuit_matrix(circuit, qubits):
     return evaluate(cirq.FrozenCircuit(circuit))
 
 
+def _low_rank_sector_matrix(circuit, qubits, basis):
+    """Apply elementary low-rank Trotter gates to rows of a fixed-N identity.
+
+    Each one-wire phase is diagonal. Every two-wire gate mixes at most
+    |01> and |10>, which are paired by flipping the two corresponding bits.
+    Cirq's qubit order is big-endian, including when a gate's wires are reversed.
+    """
+    locations = np.full(1 << len(qubits), -1, dtype=int)
+    locations[basis] = np.arange(len(basis))
+    bit = {q: 1 << (len(qubits)-1-i) for i, q in enumerate(qubits)}
+    result = np.eye(len(basis), dtype=complex)
+    layouts = {}
+    for operation in circuit.all_operations():
+        wires = operation.qubits
+        if len(wires) > 2 or isinstance(operation, cirq.CircuitOperation):
+            raise ValueError(f'Expected an elementary low-rank Trotter gate, got {operation}.')
+        if wires not in layouts:
+            local = np.zeros_like(basis)
+            for q in wires:
+                local = (local << 1) | ((basis & bit[q]) != 0)
+            rows = [np.flatnonzero(local == k) for k in range(1 << len(wires))]
+            paired = (locations[basis[rows[1]] ^ bit[wires[0]] ^ bit[wires[1]]]
+                      if len(wires) == 2 else None)
+            layouts[wires] = local, rows, paired
+        local, rows, paired = layouts[wires]
+        gate = cirq.unitary(operation)
+        diagonal = np.diag(gate)
+        off_diagonal = gate - np.diag(diagonal)
+        if np.max(abs(off_diagonal)) < 1e-15:
+            result *= diagonal[local, None]
+            continue
+        if (len(wires) != 2 or np.any(abs(off_diagonal[[0,3],:]) > 1e-13)
+                or np.any(abs(off_diagonal[:,[0,3]]) > 1e-13)):
+            raise ValueError(f'Gate changes particle number: {operation}.')
+        if len(rows[1]) != len(rows[2]) or np.any(paired < 0):
+            raise ValueError(f'Sector is not invariant under {operation}.')
+        before01 = result[rows[1]]
+        before10 = result[paired]
+        result[rows[1]] = gate[1,1]*before01 + gate[1,2]*before10
+        result[paired] = gate[2,1]*before01 + gate[2,2]*before10
+        if diagonal[0] != 1:
+            result[rows[0]] *= diagonal[0]
+        if diagonal[3] != 1:
+            result[rows[3]] *= diagonal[3]
+    return result
+
+
 def _window_count(eigenvalues, count):
     count = max(1,min(int(count),len(eigenvalues)))
     while count < len(eigenvalues) and abs(eigenvalues[count]-eigenvalues[count-1]) < 1e-9:
@@ -128,6 +175,35 @@ class Propagator:
     diagnostics: dict
     window: object = None
     _matrix: object = None
+
+    _sector_cache: object = None
+
+    def sector_matrix(self, indices, max_qubits=10):
+        """Return the invariant-sector action in the supplied bit-string order."""
+        if len(self.qubits) > max_qubits:
+            raise ValueError('Propagator matrix exceeds max_dense_qubits.')
+        basis = np.asarray(indices)
+        dim = 1 << len(self.qubits)
+        if (basis.ndim != 1 or not len(basis) or not np.issubdtype(basis.dtype, np.integer)
+                or np.min(basis) < 0 or np.max(basis) >= dim or len(np.unique(basis)) != len(basis)):
+            raise ValueError('Provide unique integer computational-basis indices in range.')
+        if self._sector_cache is not None and np.array_equal(basis, self._sector_cache[0]):
+            return self._sector_cache[1]
+        if self.diagnostics.get('method') == 'low_rank':
+            unitary = _low_rank_sector_matrix(self.circuit, self.qubits, basis)
+        else:
+            if self.diagnostics.get('method') == 'exact_matrix' and self.qubits:
+                # build_propagator emits one MatrixGate in self.qubits order.
+                operation = next(self.circuit.all_operations())
+                full = cirq.unitary(operation)
+            else:
+                full = self.matrix(max_qubits)
+            outside = np.setdiff1d(np.arange(dim), basis)
+            if len(outside) and np.linalg.norm(full[np.ix_(outside, basis)]) > 1e-9:
+                raise ValueError('Propagator does not preserve the requested sector.')
+            unitary = full[np.ix_(basis, basis)]
+        self._sector_cache = basis.copy(), unitary
+        return unitary
 
     def matrix(self, max_qubits=10):
         if len(self.qubits)>max_qubits:

@@ -6,6 +6,8 @@ run_reaction(config) returns tables, circuits, states and diagnostics in memory.
 plot_results(result) returns the same figures used by the notebooks. Nothing
 is saved unless save_outputs is per_geometry or at_end. Use simulate=False
 for large circuit/resource jobs: it deliberately does not invent energy data.
+Use --plots-only for full trajectories when figures, measurement tables and
+diagnostics suffice. Set --n-applications to change the W budget per geometry.
 
 Dependencies: NumPy, SciPy, Cirq, OpenFermion, PySCF, matplotlib; pyLIQTR and
 Rottnest for resources. Relative input paths are resolved against this file.
@@ -63,7 +65,8 @@ USER_CONFIG = {
     'physical_resources':False, 'physical_timeout':1800,
     'physical_architecture':'Four Stage Superconducting', 'physical_layout':None,
     'save_outputs':'none', 'outdir':os.environ.get('TARGET_DIR','rxn_outputs'),
-    'show_plots':False,
+    'show_plots':False, 'plots_only':False,
+    'reaction_label':None, 'transition_state_frame':None,
 }
 
 
@@ -167,11 +170,22 @@ def run_reaction(config=None):
         raise ValueError('Carrying states along this driver requires aligned orbital coordinates.')
     path,frames = _frames(c)
     result = dict(config=c,summary=[],energy_rows=[],geometries=[],logical=[],logical_total=None,physical=[],
-        metadata=dict(input_path=str(path),input_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-            data_source_commit='2a200b7e3f899ce8d1ad642748139f88807d28fd',
+        metadata=dict(input_path=str(path.resolve()),input_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
             energy_units='Hartree',save_outputs=c['save_outputs'],complete=False,
             resource_scope='unitary W sequence; preparation, ancilla reset and energy measurement excluded'))
+    if path.resolve() == Path(__file__).with_name('H3_rxn_trj.xyz').resolve():
+        result['metadata']['data_source_commit'] = '2a200b7e3f899ce8d1ad642748139f88807d28fd'
+    # On long paths retain the measurements needed for the figures, while one
+    # density matrix and one geometry's W blocks suffice to carry the state.
+    compact = c['plots_only']
+    fixed_n = (compact and c['simulate'] and not c['contextual'] and
+               c['reference_sector']=='N' and c['evolution_mode']=='sampled_circuit' and
+               c['hamiltonian_simulation']=='low_rank' and not c['energy_shots'])
+    result['metadata'].update(reaction_label=c['reaction_label'],
+                              transition_state_frame=c['transition_state_frame'],
+                              density_matrix_basis='fixed N' if fixed_n else 'qubit basis')
     reference,full_rho,cumulative = None,None,0
+    path_blocks = Counter()
     try:
         for geometry_index,(frame_index,geometry) in enumerate(frames):
             start = time.perf_counter()
@@ -183,17 +197,26 @@ def run_reaction(config=None):
             jumps = make_jumps(data.system_qubits,c['jump_pairs'],conserve_spin=c['conserve_spin'],
                                spin_adapted=c['spin_adapted_jumps'],max_jump_support=c['max_jump_support'])
             basis,target,h = None,None,None
+            number_indices,sparse_h = None,None
             if c['simulate']:
                 if data.n_system>c['max_dense_qubits']:
                     raise ValueError(f'{data.n_system} system qubits exceeds max_dense_qubits. '
                         'Use simulate=False for circuits/resources; classical energy plots need a state simulator.')
-                h = data.qubit.matrix(qubits=data.system_qubits)
-                basis = sector_basis(data.n_system,data.n_electrons,c['multiplicity'],c['reference_sector'])
-                energies,vectors = np.linalg.eigh(basis.conj().T@h@basis)
+                if fixed_n:
+                    number_indices = np.array([i for i in range(1<<data.n_system)
+                                               if i.bit_count()==data.n_electrons])
+                    sparse_h = Hamiltonian.sparse_matrix(data.qubit,data.system_qubits)
+                    h = sparse_h[number_indices,:][:,number_indices].toarray()
+                    ref_h = h
+                else:
+                    h = data.qubit.matrix(qubits=data.system_qubits)
+                    basis = sector_basis(data.n_system,data.n_electrons,c['multiplicity'],c['reference_sector'])
+                    ref_h = basis.conj().T@h@basis
+                energies,vectors = np.linalg.eigh(ref_h)
                 target = float(energies[0])
                 if full_rho is None or not c['carry_state']:
                     if c['initial_state']=='ground':
-                        state = basis@vectors[:,0]
+                        state = vectors[:,0] if fixed_n else basis@vectors[:,0]
                     elif c['initial_state']=='HF':
                         na = (data.n_electrons+c['multiplicity']-1)//2
                         nb = data.n_electrons-na
@@ -202,7 +225,10 @@ def run_reaction(config=None):
                         if len(set(occupied))!=data.n_electrons or any(i<0 or i>=data.n_system for i in occupied):
                             raise ValueError('HF occupations do not match the active electron count.')
                         index = sum(1<<(data.n_system-1-i) for i in occupied)
-                        state = np.eye(1,2**data.n_system,index).ravel().astype(complex)
+                        if fixed_n:
+                            index = int(np.searchsorted(number_indices,index))
+                        state = np.zeros(len(h),complex)
+                        state[index] = 1.
                     else: raise ValueError('initial_state must be HF or ground.')
                     full_rho = np.outer(state,state.conj())
                 if full_rho.shape!=h.shape: raise ValueError('Active-space dimension changed along the path.')
@@ -213,7 +239,9 @@ def run_reaction(config=None):
                     sector_isometry=basis,retained_qubits=c['contextual_retained_qubits'],
                     max_qubits=c['max_dense_qubits'],max_nc_terms=c['contextual_max_nc_terms'])
             rho,v,projected_sector,projection_weight = None,None,None,1.
-            if c['simulate']:
+            if fixed_n:
+                rho = full_rho
+            elif c['simulate']:
                 v = reduction.isometry(c['max_dense_qubits'])
                 rho = v.conj().T@full_rho@v
                 projection_weight = float(np.trace(rho).real)
@@ -226,7 +254,7 @@ def run_reaction(config=None):
                 projected_sector = vec[:,ev>1-1e-8]
             effective,qubits = reduction.hamiltonian,reduction.qubits
             lo,hi = Hamiltonian.spectral_range(effective,qubits,method=c['spectral_method'],
-                                               max_qubits=c['max_spectral_qubits'])
+                                               max_qubits=c['max_spectral_qubits'],matrix=sparse_h)
             if c['filter_scale'] not in ('norm','spectral_width'):
                 raise ValueError('filter_scale must be norm or spectral_width.')
             scale = max(abs(lo),abs(hi)) if c['filter_scale']=='norm' else hi-lo
@@ -250,12 +278,15 @@ def run_reaction(config=None):
             if c['simulate']:
                 chain = one_ham.run_chain(factory,effective,rho,applications=applications,
                     mode=c['evolution_mode'],seed=seed,weights=c['jump_weights'],
-                    energy_stride=c['energy_stride'],energy_shots=c['energy_shots'])
-                full_rho = v@chain['rho']@v.conj().T
-                initial_energy = float(np.trace(effective.matrix(qubits=qubits)@rho).real)
-                final_energy = float(np.trace(h@full_rho).real)
-                overlap = float(np.trace(rho@chain['rho']).real)
-                sector_weight = float(np.trace(basis.conj().T@full_rho@basis).real)
+                    energy_stride=c['energy_stride'],energy_shots=c['energy_shots'],
+                    sector_indices=number_indices,sector_hamiltonian=h if fixed_n else None)
+                full_rho = chain['rho'] if fixed_n else v@chain['rho']@v.conj().T
+                initial_energy = chain['energies'][0]['energy'] if not c['energy_shots'] else float(
+                    np.einsum('ij,ji->',effective.matrix(qubits=qubits),rho).real)
+                final_energy = float(np.einsum('ij,ji->',h,full_rho).real)
+                overlap = float(np.einsum('ij,ji->',rho,chain['rho']).real)
+                sector_weight = (float(np.trace(full_rho).real) if fixed_n else
+                                 float(np.trace(basis.conj().T@full_rho@basis).real))
                 for row in chain['energies']:
                     result['energy_rows'].append(dict(row,hamiltonian_index=frame_index,
                         cumulative_W_applications=cumulative+row['step'],target_energy=target))
@@ -267,6 +298,7 @@ def run_reaction(config=None):
                 initial_energy=final_energy=overlap=sector_weight=None
             if c['logical_resources']:
                 blocks = one_ham.selected_block_counts(factory,chain['sequence'])
+                path_blocks.update(blocks)
                 logical = one_ham.pyliqtr_resources(blocks,circuit_precision=c['logical_circuit_precision'])
                 result['logical'].append(dict(hamiltonian_index=frame_index,precision_scope='this geometry',**logical))
             if c['physical_resources']:
@@ -290,11 +322,13 @@ def run_reaction(config=None):
                 propagator_build_seconds=propagator.diagnostics['build_seconds'],
                 **chain['timings'],total_seconds=time.perf_counter()-start)
             result['summary'].append(summary)
-            result['geometries'].append(dict(frame_index=frame_index,hamiltonian=data,reduction=reduction,
-                factory=factory,chain=chain,initial_rho=rho,filter=coefficients,
-                measurement_circuits=one_ham.energy_measurement_circuits(effective,qubits) if c['energy_shots'] else [],
-                diagnostics=dict(alignment=data.alignment,contextual=reduction.diagnostics,
-                                 propagation=propagator.diagnostics,channel=chain['diagnostics'])))
+            entry = dict(frame_index=frame_index,diagnostics=dict(alignment=data.alignment,
+                contextual=reduction.diagnostics,propagation=propagator.diagnostics,channel=chain['diagnostics']))
+            if not compact:
+                entry.update(hamiltonian=data,reduction=reduction,factory=factory,chain=chain,
+                    initial_rho=rho,filter=coefficients,measurement_circuits=
+                    one_ham.energy_measurement_circuits(effective,qubits) if c['energy_shots'] else [])
+            result['geometries'].append(entry)
             print(f'Frame {frame_index}: {len(qubits)} qubits, {applications} W, '
                   f'{len(factory.circuits)} cached blocks, energy={final_energy}, '
                   f'{summary["total_seconds"]:.2f} s',flush=True)
@@ -302,11 +336,8 @@ def run_reaction(config=None):
         if c['logical_resources']:
             # A separate total uses ONE synthesis-error budget for the path;
             # summing separately budgeted per-geometry T estimates is incorrect.
-            blocks = Counter()
-            for g in result['geometries']:
-                blocks.update(one_ham.selected_block_counts(g['factory'],g['chain']['sequence']))
             result['logical_total'] = one_ham.pyliqtr_resources(
-                blocks,circuit_precision=c['logical_circuit_precision'])
+                path_blocks,circuit_precision=c['logical_circuit_precision'])
         result['metadata']['complete'] = True
     except Exception as error:
         result['metadata']['error'] = f'{type(error).__name__}: {error}'
@@ -322,9 +353,20 @@ def plot_results(result, show=True):
     rows = result['summary']; figures = {}
     if not rows: return figures
     xs = [r['hamiltonian_index'] for r in rows]
-    def figure(name,ylabel,title):
+    metadata = result.get('metadata', {})
+    transition_state = metadata.get('transition_state_frame')
+    reaction = metadata.get('reaction_label')
+    long_path = len(xs) > 12
+    budgets = {r.get('W_applications') for r in rows}
+    if reaction and len(budgets) == 1 and None not in budgets and result['config'].get('evolution_mode') == 'sampled_circuit':
+        reaction = f'{reaction} · {budgets.pop()} sampled W per geometry'
+    def figure(name,ylabel,title,*,geometry_axis=True):
         fig,ax = plt.subplots(figsize=(8,4))
+        if reaction:
+            title = f'{reaction}\n{title}'
         ax.set(xlabel='Hamiltonian / original geometry index',ylabel=ylabel,title=title)
+        if geometry_axis and transition_state in xs:
+            ax.axvline(transition_state,ls='--',lw=1,color='0.4',label=f'TS (frame {transition_state})')
         ax.grid(alpha=.25); figures[name] = fig
         return fig,ax
     if result['config']['simulate']:
@@ -336,15 +378,29 @@ def plot_results(result, show=True):
         ax.semilogy(xs,[max(abs(r['final_energy_error'])*1000,1e-8) for r in rows],'-o')
         ax.axhline(1.6,ls=':',color='black',label='Chemical accuracy (1.6 mHa)');ax.legend();fig.tight_layout()
         fig,ax = figure('overlap_vs_hamiltonian_index',r'Re Tr($\rho_{in}\rho_{out}$)','Initial/final density overlap')
-        ax.plot(xs,[r['initial_final_overlap'] for r in rows],'-o');fig.tight_layout()
-        fig,ax = figure('energy_vs_w_applications','Energy (Hartree)','Energy during the W chain')
+        ax.plot(xs,[r['initial_final_overlap'] for r in rows],'-o')
+        if transition_state in xs: ax.legend()
+        fig.tight_layout()
+        fig,ax = figure('energy_vs_w_applications','Energy (Hartree)','Energy during the W chain',geometry_axis=False)
         ax.set_xlabel('Cumulative W applications')
+        by_frame = {x: [] for x in xs}
+        for point in result['energy_rows']:
+            by_frame[point['hamiltonian_index']].append(point)
         for x in xs:
-            selected = [r for r in result['energy_rows'] if r['hamiltonian_index']==x]
+            selected = by_frame[x]
             positions = [r['cumulative_W_applications'] for r in selected]
+            if long_path:
+                label = 'Energy during W' if x == xs[0] else None
+                reference_label = 'Reference ground' if x == xs[0] else None
+            else:
+                label,reference_label = f'H {x}',None
             ax.errorbar(positions,[r['energy'] for r in selected],
-                        yerr=[r['energy_standard_error'] for r in selected],marker='.',label=f'H {x}')
-            ax.hlines(selected[0]['target_energy'],min(positions),max(positions),linestyle=':',alpha=.6)
+                        yerr=[r['energy_standard_error'] for r in selected],
+                        marker=None if long_path else '.',color='C0' if long_path else None,label=label)
+            ax.hlines(selected[0]['target_energy'],positions[0],positions[-1],linestyle=':',
+                      color='C1' if long_path else None,alpha=.9 if long_path else .6,label=reference_label)
+            if x == transition_state:
+                ax.axvspan(positions[0],positions[-1],alpha=.12,color='0.3',label=f'TS (frame {x})')
         ax.legend(fontsize=7,ncol=min(4,len(xs)));fig.tight_layout()
     fig,ax = figure('timing_vs_hamiltonian_index','Wall time (s)','Measured classical run time')
     for key in ['chemistry_seconds','propagator_build_seconds','kraus_build_seconds','channel_apply_seconds']:
@@ -355,7 +411,7 @@ def plot_results(result, show=True):
         ax.plot(xs,[r['original_qubits'] for r in rows],label='Original')
         ax.plot(xs,[r['retained_qubits'] for r in rows],'-o',label='Retained');ax.legend();fig.tight_layout()
     if result['config']['hamiltonian_simulation']=='low_energy':
-        fig,ax = figure('low_energy_trotter','Restricted operator error','Low-energy product-formula calibration')
+        fig,ax = figure('low_energy_trotter','Restricted operator error','Low-energy product-formula calibration',geometry_axis=False)
         ax.set_xlabel('Trotter repetitions')
         for g in result['geometries']:
             scan = g['diagnostics']['propagation']['error_scan']
@@ -382,9 +438,11 @@ def save_results(result):
         with tempfile.NamedTemporaryFile(mode=mode,dir=root,delete=False) as f:
             writer(f);temporary = f.name
         os.replace(temporary,root/name)
-    for name,rows in [('energy_vs_hamiltonian_index.csv',result['summary']),
-                      ('energy_vs_w_applications.csv',result['energy_rows']),
-                      ('overlap_vs_hamiltonian_index.csv',result['summary'])]:
+    tables = [('energy_vs_hamiltonian_index.csv',result['summary']),
+              ('energy_vs_w_applications.csv',result['energy_rows'])]
+    if not result['config'].get('plots_only'):
+        tables.append(('overlap_vs_hamiltonian_index.csv',result['summary']))
+    for name,rows in tables:
         def write(f,rows=rows):
             if rows:
                 keys = list(dict.fromkeys(k for row in rows for k in row))
@@ -393,12 +451,16 @@ def save_results(result):
     meta = dict(result['metadata'],config=result['config'],logical=result['logical'],
                 logical_total=result['logical_total'],physical=result['physical'],
                 diagnostics=[g['diagnostics'] for g in result['geometries']])
+    for name, fig in plot_results(result, show=False).items():
+        try:
+            atomic(name + '.png', lambda f: fig.savefig(f, format='png', dpi=160), 'wb')
+        finally:
+            plt.close(fig)
+    if not result['config'].get('plots_only'):
+        atomic('all_W_circuits_by_geometry.pkl',lambda f:pickle.dump(
+            [[g['factory'].circuit(i) for i in g['chain']['sequence']] for g in result['geometries']],f),'wb')
+        atomic('final_rhos_by_geometry.pkl',lambda f:pickle.dump([g['chain']['rho'] for g in result['geometries']],f),'wb')
     atomic('run_metadata.json',lambda f:json.dump(meta,f,indent=2,default=lambda x:x.tolist() if isinstance(x,np.ndarray) else str(x)))
-    atomic('all_W_circuits_by_geometry.pkl',lambda f:pickle.dump(
-        [[g['factory'].circuit(i) for i in g['chain']['sequence']] for g in result['geometries']],f),'wb')
-    atomic('final_rhos_by_geometry.pkl',lambda f:pickle.dump([g['chain']['rho'] for g in result['geometries']],f),'wb')
-    for name,fig in plot_results(result,show=False).items():
-        fig.savefig(root/(name+'.png'),dpi=160);plt.close(fig)
 
 
 def main():
@@ -408,8 +470,9 @@ def main():
     parser.add_argument('--convergence-example',action='store_true')
     for key,default in USER_CONFIG.items():
         option = '--'+key.replace('_','-')
-        if isinstance(default,bool): parser.add_argument(option,dest=key,action=argparse.BooleanOptionalAction,default=None)
-        else: parser.add_argument(option,dest=key,default=None)
+        options = list(dict.fromkeys((option.lower(),option)))
+        if isinstance(default,bool): parser.add_argument(*options,dest=key,action=argparse.BooleanOptionalAction,default=None)
+        else: parser.add_argument(*options,dest=key,default=None)
     args = vars(parser.parse_args())
     small,convergence = args.pop('small_example'),args.pop('convergence_example')
     if small and convergence: parser.error('Choose either --small-example or --convergence-example.')

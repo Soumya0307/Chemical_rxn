@@ -23,6 +23,7 @@ import sys
 import time
 import types
 import numpy as np
+from scipy import sparse
 import cirq
 if __package__:
     from . import Hamiltonian
@@ -32,6 +33,21 @@ else:
     import Hamiltonian
     from filter import SquareWaveFilter, kick, make_jumps
     from low_trotter import build_propagator, circuit_matrix
+
+
+def _sector_jump(operator, qubits, indices):
+    """Restrict the whole hopping operator. Individual JW words may leave the sector."""
+    if hasattr(cirq.PauliString, 'sparse_matrix'):
+        matrix = sum((word.sparse_matrix(qubits) for word in operator),
+                     sparse.csr_matrix((2**len(qubits), 2**len(qubits)), dtype=complex))
+    else:
+        matrix = sparse.csr_matrix(operator.matrix(qubits=qubits))
+    columns = matrix.tocsr()[:, indices]
+    outside = np.ones(matrix.shape[0], dtype=bool)
+    outside[indices] = False
+    if sparse.linalg.norm(columns[outside]) > 1e-10:
+        raise ValueError('The jump operator leaves the supplied sector.')
+    return columns[indices].tocsr()
 
 
 @dataclass
@@ -109,21 +125,38 @@ class WFactory:
             self.timings['circuit_build_seconds'] += time.perf_counter()-start
         return self.circuits[index]
 
-    def kraus(self, index):
+    def kraus(self, index, *, sector_indices=None):
+        """Return the two ancilla-reset Kraus blocks in the specified basis order."""
         if len(self.qubits)>self.max_qubits:
             raise ValueError('Kraus simulation exceeds max_dense_qubits; use simulate=False.')
-        if index not in self.channels:
+        sector_key = tuple(sector_indices) if sector_indices is not None else None
+        cache_key = index if sector_key is None else (index, sector_key)
+        if cache_key not in self.channels:
             start = time.perf_counter()
             self.circuit(index)
-            d = 2**len(self.qubits)
-            u = self.propagator.matrix(self.max_qubits)
+            u = (self.propagator.matrix(self.max_qubits) if sector_key is None
+                 else self.propagator.sector_matrix(sector_key, self.max_qubits))
+            d = len(u)
             powers, kicks = {1:u,-1:u.conj().T,0:np.eye(d)},{}
             # Only the ancilla-|0> input columns are needed for the channel.
             blocks = np.vstack([np.eye(d,dtype=complex),np.zeros((d,d),complex)])
             operator = self.jumps[index].operator
             terms = list(operator)
             commuting = all(cirq.commutes(a,b) for i,a in enumerate(terms) for b in terms[i+1:])
-            if commuting:
+            hop = None
+            if sector_key is not None:
+                if not commuting:
+                    raise ValueError('Sector simulation requires commuting Pauli terms within each kick.')
+                restricted = _sector_jump(operator, self.qubits, np.asarray(sector_key))
+                square = restricted @ restricted
+                # An ordinary JW hop has eigenvalues -1, 0, 1. This polynomial
+                # gives its exact exponential and keeps the ancilla kick sparse.
+                if sparse.linalg.norm(square @ restricted - restricted) <= 1e-12:
+                    hop = restricted
+                    sparse_eye = sparse.identity(d, dtype=complex, format='csr')
+                else:
+                    eigenvalues,eigenvectors = np.linalg.eigh(restricted.toarray())
+            elif commuting:
                 eigenvalues,eigenvectors = np.linalg.eigh(operator.matrix(qubits=self.qubits))
             for kind,value in self._schedule():
                 if kind == 'prop':
@@ -135,10 +168,17 @@ class WFactory:
                         if commuting:
                             theta = np.sqrt(self.tau)*abs(value)/2
                             phi = np.angle(value)*(1 if self.convention=='legacy' else -1)
-                            cosine = (eigenvectors*np.cos(theta*eigenvalues))@eigenvectors.conj().T
-                            sine = (eigenvectors*(-1j*np.sin(theta*eigenvalues)))@eigenvectors.conj().T
-                            kicks[value] = np.block([[cosine,np.exp(1j*phi)*sine],
-                                                     [np.exp(-1j*phi)*sine,cosine]])
+                            if hop is not None:
+                                cosine = sparse_eye + (np.cos(theta)-1)*square
+                                sine = -1j*np.sin(theta)*hop
+                                kicks[value] = sparse.bmat(
+                                    [[cosine,np.exp(1j*phi)*sine],
+                                     [np.exp(-1j*phi)*sine,cosine]],format='csr')
+                            else:
+                                cosine = (eigenvectors*np.cos(theta*eigenvalues))@eigenvectors.conj().T
+                                sine = (eigenvectors*(-1j*np.sin(theta*eigenvalues)))@eigenvectors.conj().T
+                                kicks[value] = np.block([[cosine,np.exp(1j*phi)*sine],
+                                                         [np.exp(-1j*phi)*sine,cosine]])
                         else:
                             kicks[value] = circuit_matrix(self._kick(index,value),
                                                           (self.ancilla,)+self.qubits)
@@ -147,9 +187,9 @@ class WFactory:
             defect = np.linalg.norm(k0.conj().T@k0+k1.conj().T@k1-np.eye(d),2)
             if defect>1e-8:
                 raise RuntimeError(f'W channel failed trace-preservation check: {defect:.3g}')
-            self.channels[index] = k0,k1
+            self.channels[cache_key] = k0,k1
             self.timings['kraus_build_seconds'] += time.perf_counter()-start
-        return self.channels[index]
+        return self.channels[cache_key]
 
 
 def sample_sequence(n_jumps, applications, seed=123, weights=None):
@@ -206,7 +246,12 @@ def measure_energy(hamiltonian, qubits, rho, shots=0, seed=0):
 
 def run_chain(factory, hamiltonian, initial_rho, *, applications=10,
               mode='sampled_circuit', seed=123, weights=None, energy_stride=1,
-              energy_shots=0, sequence=None):
+              energy_shots=0, sequence=None, sector_indices=None, sector_hamiltonian=None):
+    """Evolve a full density matrix or its exact restriction to an invariant sector.
+
+    For sector runs, initial_rho and the optional precomputed sector_hamiltonian
+    use the order of the supplied computational-basis indices.
+    """
     if len(factory.qubits)>factory.max_qubits:
         raise ValueError('Density-matrix simulation exceeds max_dense_qubits.')
     if mode not in ('sampled_circuit','direct_circuit','averaged_matrix'):
@@ -217,15 +262,30 @@ def run_chain(factory, hamiltonian, initial_rho, *, applications=10,
             raise ValueError('Invalid explicit jump sequence.')
         choices = list(sequence)
     rho = np.asarray(initial_rho,dtype=complex).copy()
-    d = 2**len(factory.qubits)
+    full_dimension = 2**len(factory.qubits)
+    d = full_dimension
+    if sector_indices is not None:
+        sector_indices = np.asarray(sector_indices)
+        if (sector_indices.ndim != 1 or not len(sector_indices)
+                or sector_indices.dtype.kind not in 'iu'
+                or np.any(sector_indices < 0) or np.any(sector_indices >= full_dimension)
+                or len(np.unique(sector_indices)) != len(sector_indices)):
+            raise ValueError('Supply distinct computational-basis sector indices in range.')
+        if mode == 'direct_circuit' or energy_shots or factory.propagator.window is not None:
+            raise ValueError('Sector evolution supports exact energy readout and cached channels without a low-energy window.')
+        d = len(sector_indices)
+    elif sector_hamiltonian is not None:
+        raise ValueError('sector_hamiltonian requires sector_indices.')
     if rho.shape!=(d,d) or abs(np.trace(rho)-1)>1e-8 or np.linalg.norm(rho-rho.conj().T)>1e-8:
         raise ValueError('initial_rho must be a normalized Hermitian density matrix.')
     if np.linalg.eigvalsh(rho)[0]<-1e-8:
         raise ValueError('initial_rho must be positive semidefinite.')
     used = range(len(factory.jumps)) if mode=='averaged_matrix' else sorted(set(choices))
+    channels = {}
     for i in used:
         factory.circuit(i)
-        if mode != 'direct_circuit': factory.kraus(i)
+        if mode != 'direct_circuit':
+            channels[i] = factory.kraus(i,sector_indices=sector_indices)
     simulator = cirq.DensityMatrixSimulator(dtype=np.complex128,seed=seed)
     direct = {}
     if mode == 'direct_circuit':
@@ -235,7 +295,14 @@ def run_chain(factory, hamiltonian, initial_rho, *, applications=10,
             direct[i] = cirq.Circuit(op for op in cirq.decompose(factory.circuit(i)) if op.qubits)
             direct[i].append(cirq.reset(factory.ancilla))
     rows,apply_seconds,energy_seconds = [],0.,0.
-    energy_matrix = hamiltonian.matrix(qubits=factory.qubits) if not energy_shots else None
+    if sector_hamiltonian is not None:
+        energy_matrix = np.asarray(sector_hamiltonian)
+        if energy_matrix.shape != (d,d):
+            raise ValueError('sector_hamiltonian must match the dimensions of initial_rho.')
+    else:
+        energy_matrix = hamiltonian.matrix(qubits=factory.qubits) if not energy_shots else None
+        if sector_indices is not None:
+            energy_matrix = energy_matrix[np.ix_(sector_indices,sector_indices)]
     def record(step):
         nonlocal energy_seconds
         start = time.perf_counter()
@@ -261,9 +328,9 @@ def run_chain(factory, hamiltonian, initial_rho, *, applications=10,
                                         qubit_order=(factory.ancilla,)+factory.qubits)
             rho = output.final_density_matrix[:d,:d]
         elif mode == 'sampled_circuit':
-            rho = sum(k@rho@k.conj().T for k in factory.kraus(index))
+            rho = sum(k@rho@k.conj().T for k in channels[index])
         else:
-            rho = sum(p*sum(k@rho@k.conj().T for k in factory.kraus(i))
+            rho = sum(p*sum(k@rho@k.conj().T for k in channels[i])
                       for i,p in enumerate(probabilities) if p)
         apply_seconds += time.perf_counter()-start
         if step == applications or (energy_stride and step%energy_stride==0): record(step)
@@ -493,20 +560,6 @@ def __getattr__(name):
     return globals()['rottnest_executables']
 
 
-def _poll_rottnest(pool):
-    """Keep one status request outstanding while draining cached-block reports."""
-    from rottnest.process_pool import commands
-    from rottnest.process_pool.ipc_manager import IPCManager
-    pool.manager_priority_task_queue.put((commands.POLL,))
-    while True:
-        status = pool.ipc.get_item(commands.POLL,blocking=True)
-        if status is not IPCManager.NOT_FOUND:
-            return status
-        # Rottnest fetches at most five messages per call. Sending another POLL
-        # before its reply can fill both queues on large cached hierarchies.
-        pool.flush_results_cache()
-
-
 def _rottnest_worker(job_path):
     """One isolated Rottnest pool; used by physical_resources below."""
     from rottnest.plugins import executables,architectures
@@ -522,8 +575,6 @@ def _rottnest_worker(job_path):
     architectures.set_current_architecture(job['architecture'])
     layout = job['layout'] or example
     LayoutProxy.add_layout_with_id(0,layout)
-    pool = get_pool()
-    pool.poll = lambda: _poll_rottnest(pool)
     start = time.perf_counter()
     procedure = preprocess_and_execute.PreprocAndExecuteProcedure(reporting=False)
     try:
