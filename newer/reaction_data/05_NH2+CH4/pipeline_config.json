@@ -1,0 +1,20 @@
+{
+  "xyz_trajectory": "reaction_data/05_NH2+CH4/ts_irc_IRC_Full_trj.xyz",
+  "reaction_label": "NH2 + CH4 to NH3 + CH3",
+  "geometry_start": 0,
+  "geometry_stop": null,
+  "transition_state_frame": 33,
+  "basis": "sto-3g",
+  "charge": 0,
+  "multiplicity": 2,
+  "n_active_electrons": 5,
+  "n_active_orbitals": 5,
+  "active_indices": [
+    4,
+    8,
+    9,
+    10,
+    11
+  ],
+  "fix_spin_ss": 0.75
+}
