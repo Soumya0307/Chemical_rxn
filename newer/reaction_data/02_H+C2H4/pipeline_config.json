@@ -1,0 +1,13 @@
+{
+  "xyz_trajectory": "reaction_data/02_H+C2H4/ts_irc_IRC_Full_trj.xyz",
+  "reaction_label": "C2H5 to H + C2H4",
+  "geometry_start": 0,
+  "geometry_stop": null,
+  "transition_state_frame": 11,
+  "basis": "sto-3g",
+  "charge": 0,
+  "multiplicity": 2,
+  "n_active_electrons": 3,
+  "n_active_orbitals": 3,
+  "fix_spin_ss": 0.75
+}
