@@ -1,0 +1,13 @@
+{
+  "xyz_trajectory": "reaction_data/07_HCN-HNC/ts_irc_IRC_Full_trj.xyz",
+  "reaction_label": "HNC to HCN, CAS(4,4)",
+  "geometry_start": 0,
+  "geometry_stop": null,
+  "transition_state_frame": 38,
+  "basis": "sto-3g",
+  "charge": 0,
+  "multiplicity": 1,
+  "n_active_electrons": 4,
+  "n_active_orbitals": 4,
+  "fix_spin_ss": 0.0
+}
