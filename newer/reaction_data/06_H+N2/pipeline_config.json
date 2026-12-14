@@ -1,0 +1,17 @@
+{
+  "xyz_trajectory": "reaction_data/06_H+N2/ts_irc_IRC_Full_trj.xyz",
+  "reaction_label": "H + N2 to HN2",
+  "geometry_start": 0,
+  "geometry_stop": null,
+  "transition_state_frame": 90,
+  "simulate": false,
+  "logical_resources": true,
+  "spectral_method": "bound",
+  "plots_only": true,
+  "basis": "sto-3g",
+  "charge": 0,
+  "multiplicity": 2,
+  "n_active_electrons": 7,
+  "n_active_orbitals": 7,
+  "fix_spin_ss": 0.75
+}
