@@ -1,0 +1,18 @@
+{
+  "xyz_trajectory": "reaction_data/01_H+HF/ts_irc_IRC_Full_trj.xyz",
+  "reaction_label": "H + HF exchange",
+  "geometry_start": 0,
+  "geometry_stop": null,
+  "transition_state_frame": 46,
+  "basis": "sto-3g",
+  "charge": 0,
+  "multiplicity": 2,
+  "n_active_electrons": 3,
+  "n_active_orbitals": 3,
+  "active_indices": [
+    2,
+    5,
+    6
+  ],
+  "fix_spin_ss": 0.75
+}
